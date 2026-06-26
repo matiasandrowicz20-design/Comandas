@@ -1,0 +1,2045 @@
+// ============================================================
+//  SISTEMA DE COMANDAS - Code.gs  v6.0
+//  Desglose de comensales por tipo: Paciente / Autorizado / Acompañante
+// ============================================================
+
+var SPREADSHEET_ID         = "1jAJ9x6wbcFEo5F3SdUYE4T_i_HhvB5G98MNA4BLHZYw";  // ← Sheet principal (comandas)
+var SPREADSHEET_PRECIOS_ID = "1jAJ9x6wbcFEo5F3SdUYE4T_i_HhvB5G98MNA4BLHZYw";  // ← Sheet externo de precios
+
+var SHEET_RECETAS       = "Recetas";
+var SHEET_PRECIOS       = "Precios_rendimiento";
+var SHEET_PRECIOS_REND  = "Precios_rendimiento";  // hoja en el archivo principal con Precio + Rendimiento
+var SHEET_REGISTROS     = "Registros";
+var SHEET_SECTORES      = "Sectores";
+var SHEET_COSTOS        = "Costo por Menú";
+var SHEET_PRECIOS_VENTA = "Precios Venta";
+var SHEET_FOTOS_MENUS   = "Fotos Menús";
+
+// Tipos de comensal (orden fijo)
+var TIPOS_COMENSAL = ["Paciente", "Autorizado", "Acompañante"];
+
+// ============================================================
+//  PUNTO DE ENTRADA
+// ============================================================
+function doGet(e) {
+  return HtmlService
+    .createHtmlOutputFromFile("Index")
+    .setTitle("Sistema de Comandas")
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+// ============================================================
+//  HELPERS
+// ============================================================
+function _ss() {
+  if (!SPREADSHEET_ID || SPREADSHEET_ID === "PEGÁ_ACÁ_EL_ID_DE_TU_SHEET") {
+    throw new Error("Configurá el SPREADSHEET_ID en Code.gs antes de usar la app.");
+  }
+  return SpreadsheetApp.openById(SPREADSHEET_ID);
+}
+
+function _getSheet(name) {
+  var sheet = _ss().getSheetByName(name);
+  if (!sheet) throw new Error("No se encontró la hoja \"" + name + "\".");
+  return sheet;
+}
+
+function _getOrCreate(name, headers) {
+  var ss    = _ss();
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    if (headers) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight("bold");
+    }
+  }
+  return sheet;
+}
+
+function round2(n) { return Math.round(n * 100) / 100; }
+
+// Costo de un ingrediente aplicando la regla de rendimiento.
+//  precio: precio del producto (por compra) | rend: rendimiento (o null)
+//  cantidad: cantidad usada (pesoBruto × comensales, ya multiplicado)
+//  Si hay rendimiento: precio ÷ rend × cantidad. Si no: precio × cantidad (vieja).
+function _costoIngr(precio, rend, cantidad) {
+  if (precio === null || precio === undefined) return null;
+  if (rend && rend > 0) return round2((precio / rend) * cantidad);
+  return round2(precio * cantidad);
+}
+
+// Diferencia en minutos (absoluta) entre dos horas "HH:mm". Si no parsea, devuelve un número grande.
+function _minutosEntre(h1, h2) {
+  function aMin(h) {
+    var m = String(h).match(/(\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    return parseInt(m[1],10)*60 + parseInt(m[2],10);
+  }
+  var a = aMin(h1), b = aMin(h2);
+  if (a === null || b === null) return 9999;
+  return Math.abs(a - b);
+}
+
+// Normaliza el objeto de desglose {Paciente, Autorizado, Acompañante}
+// y calcula el total. Si no viene desglose, todo va a "Paciente".
+function _normalizarDesglose(desglose, comensalesTotal) {
+  var d = { "Paciente": 0, "Autorizado": 0, "Acompañante": 0 };
+  var suma = 0;
+  if (desglose && typeof desglose === "object") {
+    for (var k in d) {
+      var v = parseInt(desglose[k], 10);
+      if (!isNaN(v) && v > 0) { d[k] = v; suma += v; }
+    }
+  }
+  // Si no hay desglose pero hay total, lo asignamos a Paciente (compatibilidad)
+  if (suma === 0 && comensalesTotal && comensalesTotal > 0) {
+    d["Paciente"] = comensalesTotal;
+    suma = comensalesTotal;
+  }
+  return { desglose: d, total: suma };
+}
+
+// Texto corto del desglose: "70 Pac · 80 Aut · 10 Acomp" (omite los que son 0)
+function _textoDesglose(d) {
+  if (!d) return "";
+  var partes = [];
+  if (d["Paciente"]    > 0) partes.push(d["Paciente"]    + " Pac");
+  if (d["Autorizado"]  > 0) partes.push(d["Autorizado"]  + " Aut");
+  if (d["Acompañante"] > 0) partes.push(d["Acompañante"] + " Acomp");
+  return partes.join(" · ");
+}
+
+// ============================================================
+//  PRECIOS — lee de la hoja "Precios_rendimiento" del archivo principal
+//  (Código, Producto, UM, Precio, Rendimiento, ...). Con fallback al
+//  Sheet de precios separado por compatibilidad.
+// ============================================================
+function _sheetPrecios() {
+  // Prioridad 1: hoja "Precios_rendimiento" en el archivo PRINCIPAL.
+  try {
+    var hojaRend = _ss().getSheetByName(SHEET_PRECIOS_REND);
+    if (hojaRend) return hojaRend;
+  } catch(e) { /* si falla, se intenta el Sheet separado */ }
+
+  // Prioridad 2 (compatibilidad): Sheet de precios separado.
+  if (!SPREADSHEET_PRECIOS_ID || SPREADSHEET_PRECIOS_ID === "PEGÁ_ACÁ_EL_ID_DEL_SHEET_DE_PRECIOS") {
+    throw new Error("No se encontró la hoja \"" + SHEET_PRECIOS_REND + "\" en el archivo principal ni un Sheet de precios configurado.");
+  }
+  var ss    = SpreadsheetApp.openById(SPREADSHEET_PRECIOS_ID);
+  var sheet = ss.getSheetByName(SHEET_PRECIOS);
+  if (!sheet) throw new Error("No se encontró la pestaña \"" + SHEET_PRECIOS + "\" en el Sheet de precios.");
+  return sheet;
+}
+
+
+// Convierte un valor numérico de la hoja (número o texto con coma/punto)
+// a número. A diferencia de _parsePrecio, permite 0 y devuelve 0 si no es válido.
+// Soluciona el caso de valores guardados como texto "0,18" (coma decimal).
+function _num(val) {
+  if (val === null || val === undefined || val === "") return 0;
+  if (typeof val === "number") return val;
+  var s = String(val).trim();
+  if (s === "" || s === "-") return 0;
+  s = s.replace(/\s/g, "");
+  var tienePunto = s.indexOf(".") !== -1;
+  var tieneComa  = s.indexOf(",") !== -1;
+  if (tienePunto && tieneComa) {
+    s = s.replace(/\./g, "").replace(",", ".");   // formato argentino
+  } else if (tieneComa) {
+    s = s.replace(",", ".");                       // coma decimal
+  }
+  var n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
+}
+
+// Devuelve una cantidad ENTENDIBLE para mostrar en la comanda.
+// Lógica simple y confiable basada en la unidad de medida (UM):
+//   - KG / KGS / GR: producto a granel -> mostrar el peso real (kg o g)
+//   - LT / L: líquido a granel -> mostrar litros (o ml)
+//   - resto (UN, CA, etc.): descartable/individual -> 1 por comensal => N unidades
+// pesoBrutoTotal = pesoBruto * comensales ; comensales = total de comensales
+function _cantidadMostrada(producto, um, pesoBrutoTotal, comensales) {
+  var total = Number(pesoBrutoTotal) || 0;
+  var com   = Number(comensales) || 0;
+  var umv   = String(um).trim().toUpperCase();
+
+  // A granel por peso
+  if (umv === "KG" || umv === "KGS" || umv === "KILO" || umv === "KILOS") {
+    if (total < 1) return Math.round(total * 1000) + " g";
+    return (Math.round(total * 100) / 100) + " kg";
+  }
+  if (umv === "GR" || umv === "GRS" || umv === "G") {
+    if (total >= 1000) return (Math.round(total/10)/100) + " kg";
+    return Math.round(total) + " g";
+  }
+  // A granel por volumen
+  if (umv === "LT" || umv === "L" || umv === "LTS" || umv === "CC" || umv === "ML") {
+    // si UM es litros, el total ya está en esa unidad
+    if (umv === "CC" || umv === "ML") {
+      if (total >= 1000) return (Math.round(total/10)/100) + " L";
+      return Math.round(total) + " ml";
+    }
+    if (total < 1) return Math.round(total * 1000) + " ml";
+    return (Math.round(total * 100) / 100) + " L";
+  }
+  // Descartables / individuales (UN, CA, PAQ, etc.): 1 por comensal
+  return com + " unid.";
+}
+
+// Convierte un valor de precio (número o texto) a número real.
+// Soporta formato argentino ("11.318,60" = 11318.60), texto con coma
+// decimal ("0,005"), y números nativos. Devuelve null si no es válido.
+function _parsePrecio(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "number") return (val > 0) ? val : null;
+  var s = String(val).trim();
+  if (s === "" || s === "-") return null;
+  // Quitar símbolos de moneda y espacios
+  s = s.replace(/\$/g, "").replace(/\s/g, "");
+  var tienePunto = s.indexOf(".") !== -1;
+  var tieneComa  = s.indexOf(",") !== -1;
+  if (tienePunto && tieneComa) {
+    // Formato argentino: punto = miles, coma = decimal -> quitar puntos, coma a punto
+    s = s.replace(/\./g, "").replace(",", ".");
+  } else if (tieneComa) {
+    // Solo coma: es el separador decimal
+    s = s.replace(",", ".");
+  }
+  // Solo punto: ya está en formato JS (decimal). No se toca.
+  var n = parseFloat(s);
+  return (!isNaN(n) && n > 0) ? n : null;
+}
+
+function _buildPrecios() {
+  var precios     = {};
+  var rendimientos = {};
+  var mesNombre   = "";
+  try {
+    var sheet = _sheetPrecios();
+    var data  = sheet.getDataRange().getValues();
+    if (data.length < 1) return { precios: precios, rendimientos: rendimientos, mesNombre: mesNombre };
+
+    var headers = data[0];
+
+    // Detectar columnas por encabezado.
+    var priceCol = -1, rendCol = -1;
+    for (var c = 0; c < headers.length; c++) {
+      var h = String(headers[c]).trim().toLowerCase();
+      if (h.indexOf("rendimiento") !== -1) rendCol = c;
+      else if (h.indexOf("precio") !== -1) { priceCol = c; mesNombre = String(headers[c]).trim(); }
+    }
+    // Si no se encontró "precio" por nombre, usar la última columna con encabezado
+    // que NO sea la de rendimiento (compatibilidad con hojas viejas).
+    if (priceCol === -1) {
+      priceCol = 3;
+      for (var c2 = headers.length - 1; c2 >= 3; c2--) {
+        if (c2 === rendCol) continue;
+        var h2 = String(headers[c2]).trim();
+        if (h2 !== "") { priceCol = c2; mesNombre = h2; break; }
+      }
+    }
+
+    for (var r = 1; r < data.length; r++) {
+    var cod = String(data[r][0]).trim();
+      if (!cod) continue;
+      var n = _parsePrecio(data[r][priceCol]);
+      if (n !== null) precios[cod] = n;
+      if (rendCol !== -1) {
+        var rend = _num(data[r][rendCol]);
+        if (rend > 0) rendimientos[cod] = rend;
+      }
+    }
+  } catch(e) {
+    Logger.log("_buildPrecios error: " + e.message);
+  }
+  return { precios: precios, rendimientos: rendimientos, mesNombre: (mesNombre && mesNombre.toLowerCase() !== "precio") ? mesNombre : "Actuales" };
+}
+
+function getMesActivo() {
+  try {
+    return _buildPrecios().mesNombre || "Sin datos";
+  } catch(e) { return "Error"; }
+}
+
+// ============================================================
+//  LOGIN
+// ============================================================
+var ADMIN_SECTOR = "Administracion";
+
+function getSectores() {
+  try {
+    var sheet = _getOrCreate(SHEET_SECTORES, ["Sector", "Contraseña", "Responsables"]);
+    var data  = sheet.getDataRange().getValues();
+    if (data.length <= 1) {
+      sheet.appendRow(["Hospital Central", "central123", "Juan Pérez,María García"]);
+      sheet.appendRow(["Hospital Sur",     "sur123",     "Carlos López"]);
+      sheet.appendRow([ADMIN_SECTOR,       "admin123",   "Administrador"]);
+      data = sheet.getDataRange().getValues();
+    }
+    var result = [];
+    for (var i = 1; i < data.length; i++) {
+      var s = String(data[i][0]).trim();
+      if (s) result.push(s);
+    }
+    return result;
+  } catch(e) { return { error: e.message }; }
+}
+
+function login(sector, password) {
+  try {
+    var sheet = _getOrCreate(SHEET_SECTORES, ["Sector", "Contraseña", "Responsables"]);
+    var data  = sheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      var s = String(data[i][0]).trim();
+      var p = String(data[i][1]).trim();
+      if (s.toLowerCase() === sector.toLowerCase() && p === password) {
+        var respRaw  = data[i].length > 2 ? String(data[i][2]).trim() : "";
+        var responsables = respRaw
+          ? respRaw.split(",").map(function(r){ return r.trim(); }).filter(function(r){ return r; })
+          : [];
+        return { success: true, sector: s, isAdmin: s === ADMIN_SECTOR, responsables: responsables };
+      }
+    }
+    return { error: "Sector o contraseña incorrectos." };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  MENÚS
+// ============================================================
+function getMenus(sector) {
+  try {
+    var data  = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var menus = [];
+    var headers    = data[0] || [];
+    var sectorCol  = -1;
+    for (var h = headers.length - 1; h >= 0; h--) {
+      if (String(headers[h]).trim().toLowerCase() === "sector") { sectorCol = h; break; }
+    }
+
+    for (var i = 1; i < data.length; i++) {
+      var m = String(data[i][0]).trim();
+      if (!m) continue;
+      if (menus.indexOf(m) !== -1) continue;
+
+      if (sectorCol >= 0 && sector && sector !== ADMIN_SECTOR) {
+        var recSector = String(data[i][sectorCol]).trim();
+        if (recSector && recSector.toLowerCase() !== sector.toLowerCase()) continue;
+      }
+      menus.push(m);
+    }
+    return menus;
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  COMANDA
+//  Acepta comensales como número (total) o como objeto desglose.
+// ============================================================
+function getComanda(menu, comensales, sector) {
+  try {
+    // Resolver total y desglose
+    var desgInfo;
+    if (comensales && typeof comensales === "object") {
+      desgInfo = _normalizarDesglose(comensales, 0);
+    } else {
+      desgInfo = _normalizarDesglose(null, parseInt(comensales, 10) || 0);
+    }
+    var totalCom = desgInfo.total;
+
+    var recData    = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var pObj       = _buildPrecios();
+    var precios    = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+    var mesNombre  = pObj.mesNombre;
+    var items      = [], totalCal = 0;
+
+    var headers   = recData[0] || [];
+    var sectorCol = -1;
+    for (var h = headers.length - 1; h >= 0; h--) {
+      if (String(headers[h]).trim().toLowerCase() === "sector") { sectorCol = h; break; }
+    }
+
+    for (var i = 1; i < recData.length; i++) {
+      var row = recData[i];
+      if (String(row[0]).trim().toLowerCase() !== menu.toLowerCase()) continue;
+
+      if (sectorCol >= 0 && sector && sector !== ADMIN_SECTOR) {
+        var recSector = String(row[sectorCol]).trim();
+        if (recSector && recSector.toLowerCase() !== sector.toLowerCase()) continue;
+      }
+
+      var codigo     = String(row[1]).trim();
+      var pesoBruto  = _num(row[4]);
+      var pesoNeto   = _num(row[6]);
+      var calorias   = _num(row[10]);
+      var precio     = precios[codigo] !== undefined ? precios[codigo] : null;
+      var rend       = rendimientos[codigo] !== undefined ? rendimientos[codigo] : null;
+      var totalBruto = round2(pesoBruto * totalCom);
+
+      // Costo del ingrediente:
+      //  - Si el producto TIENE rendimiento cargado -> fórmula nueva:
+      //      precio ÷ rendimiento × cantidad(pesoBruto) × comensales
+      //  - Si NO tiene rendimiento -> fórmula vieja (compatibilidad):
+      //      precio × pesoBruto × comensales
+      var totalPrecio = null;
+      if (precio !== null) {
+        if (rend !== null && rend > 0) {
+          totalPrecio = round2((precio / rend) * pesoBruto * totalCom);
+        } else {
+          totalPrecio = round2(precio * totalBruto);
+        }
+      }
+
+      items.push({
+        codigo:      codigo,
+        producto:    String(row[2]).trim(),
+        unidad:      String(row[3]).trim(),
+        pesoBruto:   pesoBruto,
+        factorCorr:  (_num(row[5])||1),
+        pesoNeto:    pesoNeto,
+        hc:          _num(row[7]),
+        proteinas:   _num(row[8]),
+        grasas:      _num(row[9]),
+        calorias:    calorias,
+        totalBruto:  totalBruto,
+        totalNeto:   round2(pesoNeto * totalCom),
+        cantidadMostrada: _cantidadMostrada(String(row[2]).trim(), String(row[3]).trim(), totalBruto, totalCom),
+        rendimiento: rend,
+        precio:      precio,
+        totalPrecio: totalPrecio
+      });
+      totalCal += calorias * totalCom;
+    }
+
+    // Si el menú no tiene ingredientes cargados, NO es un error:
+    // se devuelve una comanda vacía (totales en 0) para que igual se registre.
+    return {
+      menu:          menu,
+      comensales:    totalCom,
+      desglose:      desgInfo.desglose,
+      desgloseTexto: _textoDesglose(desgInfo.desglose),
+      items:         items,
+      totalCalorias: round2(totalCal),
+      sinReceta:     items.length === 0,
+      mesNombre:     mesNombre
+    };
+  } catch(e) { return { error: e.message }; }
+}
+
+function getComandas(selecciones, sector) {
+  var resultados = [];
+  for (var i = 0; i < selecciones.length; i++) {
+    // cada selección puede traer .comensales (num) o .desglose (obj)
+    var comInput = selecciones[i].desglose ? selecciones[i].desglose : selecciones[i].comensales;
+    resultados.push(getComanda(selecciones[i].menu, comInput, sector || ""));
+  }
+  return resultados;
+}
+
+// ============================================================
+//  REGISTROS  (nuevas columnas de desglose por tipo)
+// ============================================================
+var REG_HEADERS = ["Fecha","Hora","Sector","Turno","Menú","Comensales",
+                   "Paciente","Autorizado","Acompañante",
+                   "Encargado","Calorías Totales","Costo Total ($)"];
+
+function _ensureRegistros() {
+  var ss    = _ss();
+  var sheet = ss.getSheetByName(SHEET_REGISTROS);
+
+  // Si no existe, se crea con el encabezado nuevo.
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_REGISTROS);
+    sheet.getRange(1, 1, 1, REG_HEADERS.length).setValues([REG_HEADERS]);
+    sheet.getRange(1, 1, 1, REG_HEADERS.length).setFontWeight("bold");
+    return sheet;
+  }
+
+  // SEGURIDAD: esta función NUNCA borra datos. La migración masiva quedó
+  // desactivada porque la hoja ya está en formato de 12 columnas y el borrado
+  // automático era riesgoso. Como mucho, se asegura/repara el ENCABEZADO
+  // (fila 1) sin tocar ninguna fila de datos.
+  var lastRow = sheet.getLastRow();
+  var hojaVacia = (lastRow === 0);
+
+  if (hojaVacia) {
+    // Hoja totalmente vacía: solo poner encabezado.
+    sheet.getRange(1, 1, 1, REG_HEADERS.length).setValues([REG_HEADERS]);
+    sheet.getRange(1, 1, 1, REG_HEADERS.length).setFontWeight("bold");
+    return sheet;
+  }
+
+  // Verificar el encabezado actual.
+  var anchoLeer = Math.max(sheet.getLastColumn(), REG_HEADERS.length);
+  var firstRow  = sheet.getRange(1, 1, 1, anchoLeer).getValues()[0];
+  var headerOk  = true;
+  for (var i = 0; i < REG_HEADERS.length; i++) {
+    if (String(firstRow[i]).trim() !== REG_HEADERS[i]) { headerOk = false; break; }
+  }
+
+  // Si el encabezado no coincide PERO la primera fila parece un encabezado
+  // (su primera celda dice "Fecha"), lo corregimos escribiendo SOLO la fila 1.
+  // Nunca borramos las filas de datos.
+  if (!headerOk) {
+    var pareceHeader = String(firstRow[0]).trim().toLowerCase() === "fecha";
+    if (pareceHeader) {
+      sheet.getRange(1, 1, 1, REG_HEADERS.length).setValues([REG_HEADERS]);
+      sheet.getRange(1, 1, 1, REG_HEADERS.length).setFontWeight("bold");
+    }
+    // Si la fila 1 NO parece un encabezado (sería raro), no tocamos nada
+    // para no arriesgar datos. Devolvemos la hoja tal cual.
+  }
+
+  return sheet;
+}
+
+// Appends ingredient rows to "Consumo por Registro" (incluye desglose por tipo)
+function _appendConsumoDetalle(fecha, hora, sector, turno, menu, comanda, encargado) {
+  try {
+    var ss   = _ss();
+    var HOJA = "Consumo por Registro";
+    var hdrs = ["Fecha","Hora","Sector","Turno","Menú","Comensales",
+                "Paciente","Autorizado","Acompañante","Encargado",
+                "Código","Producto","UM","Peso Bruto Unit.","Peso Neto Unit.",
+                "Peso Bruto Total","Peso Neto Total","Precio Unit.","Costo Estimado"];
+    var ws = ss.getSheetByName(HOJA);
+    if (!ws) {
+      ws = ss.insertSheet(HOJA);
+      ws.getRange(1, 1, 1, hdrs.length).setValues([hdrs])
+        .setBackground("#1a4a2e").setFontColor("#FFFFFF").setFontWeight("bold");
+      ws.setFrozenRows(1);
+    }
+
+    var d     = comanda.desglose || { "Paciente":0,"Autorizado":0,"Acompañante":0 };
+    var com   = comanda.comensales;
+    var items = comanda.items;
+    var rows  = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      rows.push([fecha, hora, sector, turno, menu, com,
+        d["Paciente"]||0, d["Autorizado"]||0, d["Acompañante"]||0, encargado,
+        it.codigo, it.producto, it.unidad,
+        it.pesoBruto, it.pesoNeto,
+        round2(it.pesoBruto * com),
+        round2(it.pesoNeto  * com),
+        it.precio !== null ? it.precio : "",
+        it.totalPrecio !== null ? it.totalPrecio : ""
+      ]);
+    }
+    if (rows.length > 0) {
+      var lastRow = ws.getLastRow();
+      ws.getRange(lastRow + 1, 1, rows.length, hdrs.length).setValues(rows);
+    }
+  } catch(e) {
+    Logger.log("_appendConsumoDetalle error: " + e.message);
+  }
+}
+
+function getHistorial(sector, isAdmin, filtros) {
+  try {
+    var sheet = _ensureRegistros();
+    var last  = sheet.getLastRow();
+    if (last < 2) return [];
+
+    filtros = filtros || {};
+    var data   = sheet.getRange(2, 1, last - 1, REG_HEADERS.length).getValues();
+    var result = [];
+
+    for (var i = 0; i < data.length; i++) {
+      var row     = data[i];
+      var fMenu   = row[4] ? String(row[4]) : "";
+      if (!fMenu) continue;
+
+      var tz      = Session.getScriptTimeZone();
+      var fFecha  = row[0] instanceof Date
+        ? Utilities.formatDate(row[0], tz, "dd/MM/yyyy")
+        : String(row[0]);
+      var fHora   = row[1] instanceof Date
+        ? Utilities.formatDate(row[1], tz, "HH:mm")
+        : (row[1] ? String(row[1]) : "");
+      var fSector = String(row[2]).trim();
+      var fTurno  = String(row[3]).trim();
+      if (!isAdmin && fSector.toLowerCase() !== sector.toLowerCase()) continue;
+      if (isAdmin && filtros.sector && filtros.sector !== "TODOS" && fSector.toLowerCase() !== filtros.sector.toLowerCase()) continue;
+      if (filtros.turno && filtros.turno !== "TODOS" && fTurno.toLowerCase() !== filtros.turno.toLowerCase()) continue;
+
+      if (filtros.fechaDesde || filtros.fechaHasta) {
+        var partes = fFecha.split("/");
+        if (partes.length === 3) {
+          var dFila = new Date(parseInt(partes[2]), parseInt(partes[1])-1, parseInt(partes[0]));
+          if (filtros.fechaDesde) {
+            var pd = filtros.fechaDesde.split("-");
+            if (dFila < new Date(parseInt(pd[0]), parseInt(pd[1])-1, parseInt(pd[2]))) continue;
+          }
+          if (filtros.fechaHasta) {
+            var ph = filtros.fechaHasta.split("-");
+            if (dFila > new Date(parseInt(ph[0]), parseInt(ph[1])-1, parseInt(ph[2]))) continue;
+          }
+        }
+      }
+
+      var desg = { "Paciente": Number(row[6])||0, "Autorizado": Number(row[7])||0, "Acompañante": Number(row[8])||0 };
+
+      result.push({
+        fecha:        fFecha,
+        hora:         fHora,
+        sector:       fSector,
+        turno:        fTurno,
+        menu:         fMenu,
+        comensales:   row[5] ? Number(row[5]) : 0,
+        desglose:     desg,
+        desgloseTexto: _textoDesglose(desg),
+        encargado:    row[9] ? String(row[9]) : "",
+        calorias:     row[10] ? Number(row[10]) : 0,
+        costo:        row[11] ? Number(row[11]) : 0
+      });
+    }
+    result.reverse();
+    return result;
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  CONSUMO ESPERADO (lee hoja Consumo por Registro con desglose)
+//  Cols: Fecha0 Hora1 Sector2 Turno3 Menu4 Com5 Pac6 Aut7 Acomp8 Enc9
+//        Cod10 Prod11 UM12 PBU13 PNU14 PBT15 PNT16 Precio17 Costo18
+// ============================================================
+function getConsumoDetalle(filtros, sector, isAdmin) {
+  try {
+    var HOJA = "Consumo por Registro";
+    var ss   = _ss();
+    var ws   = ss.getSheetByName(HOJA);
+    if (!ws || ws.getLastRow() < 2) {
+      return { ingredientes: [], totales: { registros:0, comensales:0, pesoBruto:0, pesoNeto:0, costoTotal:0 } };
+    }
+
+    var last = ws.getLastRow();
+    var cols = ws.getLastColumn();
+    var readCols = Math.min(cols, 19);
+    var data     = ws.getRange(2, 1, last - 1, readCols).getValues();
+
+    filtros = filtros || {};
+    var filtroSector  = isAdmin ? (filtros.sector || "TODOS") : sector;
+    var ingredMap     = {};
+    var registrosSet  = {};
+    var totComensales = 0;
+
+    for (var i = 0; i < data.length; i++) {
+      var row     = data[i];
+      var fFecha  = "";
+      if (row[0]) {
+        fFecha = row[0] instanceof Date
+          ? Utilities.formatDate(row[0], Session.getScriptTimeZone(), "dd/MM/yyyy")
+          : String(row[0]);
+      }
+      var fSector = row[2] ? String(row[2]).trim() : "";
+      var fTurno  = row[3] ? String(row[3]).trim() : "";
+      var fMenu   = row[4] ? String(row[4]).trim() : "";
+      var fCom    = row[5] ? Number(row[5]) : 0;
+      var fCod    = row[10] ? String(row[10]).trim() : "";
+      var fProd   = row[11] ? String(row[11]).trim() : "";
+      var fUM     = row[12] ? String(row[12]).trim() : "";
+      var fPBT    = row[15] ? Number(row[15]) : 0;
+      var fPNT    = row[16] ? Number(row[16]) : 0;
+      var fPrecio = (readCols >= 18 && row[17] !== undefined && row[17] !== "") ? Number(row[17]) : null;
+      var fCosto  = (readCols >= 19 && row[18] !== undefined && row[18] !== "") ? Number(row[18]) : null;
+
+      if (!fMenu || !fCod) continue;
+
+      if (filtroSector !== "TODOS" && fSector.toLowerCase() !== filtroSector.toLowerCase()) continue;
+      if (filtros.menu  && filtros.menu  !== "TODOS" && fMenu.toLowerCase()   !== filtros.menu.toLowerCase())   continue;
+      if (filtros.turno && filtros.turno !== "TODOS" && fTurno.toLowerCase()  !== filtros.turno.toLowerCase())  continue;
+
+      if (filtros.fechaDesde || filtros.fechaHasta) {
+        var dFila;
+        if (row[0] instanceof Date) {
+          dFila = new Date(row[0].getFullYear(), row[0].getMonth(), row[0].getDate());
+        } else {
+          var partes = fFecha.split("/");
+          if (partes.length === 3) dFila = new Date(parseInt(partes[2]), parseInt(partes[1])-1, parseInt(partes[0]));
+        }
+        if (dFila) {
+          if (filtros.fechaDesde) {
+            var pd = filtros.fechaDesde.split("-");
+            if (dFila < new Date(parseInt(pd[0]), parseInt(pd[1])-1, parseInt(pd[2]))) continue;
+          }
+          if (filtros.fechaHasta) {
+            var ph = filtros.fechaHasta.split("-");
+            if (dFila > new Date(parseInt(ph[0]), parseInt(ph[1])-1, parseInt(ph[2]))) continue;
+          }
+        }
+      }
+
+      var regKey = fFecha + "|" + String(row[1]) + "|" + fSector + "|" + fMenu;
+      if (!registrosSet[regKey]) {
+        registrosSet[regKey] = fCom;
+        totComensales += fCom;
+      }
+
+      if (!ingredMap[fCod]) {
+        ingredMap[fCod] = {
+          codigo: fCod, producto: fProd, unidad: fUM,
+          pesoBrutoTotal: 0, pesoNetoTotal: 0,
+          precio: fPrecio, costoTotal: 0, tienePrecio: fPrecio !== null
+        };
+      }
+      ingredMap[fCod].pesoBrutoTotal = round2(ingredMap[fCod].pesoBrutoTotal + fPBT);
+      ingredMap[fCod].pesoNetoTotal  = round2(ingredMap[fCod].pesoNetoTotal  + fPNT);
+      if (fCosto !== null) {
+        ingredMap[fCod].costoTotal = round2(ingredMap[fCod].costoTotal + fCosto);
+      }
+    }
+
+    var ingredientes = [];
+    var totBruto = 0, totNeto = 0, totCosto = 0;
+    for (var k in ingredMap) {
+      ingredientes.push(ingredMap[k]);
+      totBruto += ingredMap[k].pesoBrutoTotal;
+      totNeto  += ingredMap[k].pesoNetoTotal;
+      totCosto += ingredMap[k].costoTotal;
+    }
+    ingredientes.sort(function(a,b){ return a.producto > b.producto ? 1 : -1; });
+
+    var totRegistros = 0;
+    for (var rk in registrosSet) totRegistros++;
+
+    return {
+      ingredientes: ingredientes,
+      totales: {
+        registros:  totRegistros,
+        comensales: totComensales,
+        pesoBruto:  round2(totBruto),
+        pesoNeto:   round2(totNeto),
+        costoTotal: round2(totCosto)
+      }
+    };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  ADMIN: COSTO + NUTRICIÓN POR MENÚ
+// ============================================================
+function getCostosAdmin() {
+  try {
+    var recData   = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var pObj      = _buildPrecios();
+    var precios   = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+    var mesNombre = pObj.mesNombre;
+    var menus     = [];
+
+    var headers   = recData[0] || [];
+    var sectorCol = -1;
+    for (var h = headers.length - 1; h >= 0; h--) {
+      if (String(headers[h]).trim().toLowerCase() === "sector") { sectorCol = h; break; }
+    }
+
+    for (var i = 1; i < recData.length; i++) {
+      var m = String(recData[i][0]).trim();
+      if (m && menus.indexOf(m) === -1) menus.push(m);
+    }
+    menus.sort();
+
+    var rows = [], sinPrecioGlobal = [];
+
+    for (var m = 0; m < menus.length; m++) {
+      var menu = menus[m];
+      var costo = 0, hc = 0, prot = 0, gras = 0, cal = 0;
+      var conP = 0, sinP = 0, faltantes = [];
+      var menuSector = "";
+
+      for (var r = 1; r < recData.length; r++) {
+        if (String(recData[r][0]).trim().toLowerCase() !== menu.toLowerCase()) continue;
+        var cod = String(recData[r][1]).trim();
+        var pb  = _num(recData[r][4]);
+        var pr  = precios[cod] !== undefined ? precios[cod] : null;
+
+        if (!menuSector && sectorCol >= 0) {
+          menuSector = String(recData[r][sectorCol]).trim();
+        }
+
+        hc   += _num(recData[r][7]);
+        prot += _num(recData[r][8]);
+        gras += _num(recData[r][9]);
+        cal  += _num(recData[r][10]);
+
+        if (pr !== null) { costo += _costoIngr(pr, rendimientos[cod], pb); conP++; }
+        else {
+          sinP++;
+          faltantes.push(String(recData[r][2]).trim() + " (" + cod + ")");
+          if (sinPrecioGlobal.indexOf(cod) === -1) sinPrecioGlobal.push(cod);
+        }
+      }
+
+      rows.push({
+        menu:      menu,
+        sector:    menuSector,
+        costo:     round2(costo),
+        costoObs:  sinP > 0 ? "Parcial - faltan " + sinP + " precios" : "",
+        hc:        round2(hc),
+        proteinas: round2(prot),
+        grasas:    round2(gras),
+        calorias:  round2(cal),
+        conPrecio: conP,
+        sinPrecio: sinP,
+        faltantes: faltantes.join("; ")
+      });
+    }
+
+    return { rows: rows, sinPrecioGlobal: sinPrecioGlobal, mesNombre: mesNombre };
+  } catch(e) { return { error: e.message }; }
+}
+
+function generarHojaCostos() {
+  try {
+    var datos = getCostosAdmin();
+    if (datos.error) return { error: datos.error };
+
+    var ss = _ss();
+    var ex = ss.getSheetByName(SHEET_COSTOS);
+    if (ex) ss.deleteSheet(ex);
+    var ws = ss.insertSheet(SHEET_COSTOS);
+
+    var VERDE = "#1a4a2e", VCL = "#d4edda", AMA = "#fff3cd", RCL = "#fdecea";
+
+    ws.getRange("A1:K1").merge();
+    ws.getRange("A1").setValue("COSTO Y NUTRICIÓN POR MENÚ (por comensal) — Precios: " + (datos.mesNombre || "sin datos"))
+      .setBackground(VERDE).setFontColor("#FFFFFF").setFontWeight("bold")
+      .setFontSize(13).setHorizontalAlignment("center");
+    ws.setRowHeight(1, 32);
+
+    ws.getRange("A2:K2").merge();
+    ws.getRange("A2").setValue("Generado: " + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm"))
+      .setBackground("#e8f4fd").setFontColor("#0c5460").setFontStyle("italic").setFontSize(9);
+    ws.setRowHeight(2, 18);
+
+    var hdrs = ["Menú","Sector","Costo ($)","Obs. costo","HC (g)","Proteínas (g)","Grasas (g)","Calorías","Con precio","Sin precio","Prod. faltantes"];
+    ws.getRange(3, 1, 1, hdrs.length).setValues([hdrs])
+      .setBackground("#2d7a4f").setFontColor("#FFFFFF").setFontWeight("bold").setHorizontalAlignment("center");
+    ws.setRowHeight(3, 26);
+
+    for (var i = 0; i < datos.rows.length; i++) {
+      var row = datos.rows[i];
+      var r   = i + 4;
+      var bg  = row.sinPrecio === 0 ? VCL : (row.conPrecio === 0 ? RCL : AMA);
+      ws.getRange(r,1).setValue(row.menu);
+      ws.getRange(r,2).setValue(row.sector);
+      ws.getRange(r,3).setValue(row.costo).setNumberFormat('"$"#,##0.00');
+      ws.getRange(r,4).setValue(row.costoObs);
+      ws.getRange(r,5).setValue(row.hc);
+      ws.getRange(r,6).setValue(row.proteinas);
+      ws.getRange(r,7).setValue(row.grasas);
+      ws.getRange(r,8).setValue(row.calorias);
+      ws.getRange(r,9).setValue(row.conPrecio);
+      ws.getRange(r,10).setValue(row.sinPrecio);
+      ws.getRange(r,11).setValue(row.faltantes);
+      ws.getRange(r, 1, 1, 11).setBackground(bg);
+      ws.setRowHeight(r, 20);
+    }
+
+    var last = datos.rows.length + 4;
+    ws.getRange(last, 1, 1, 11).merge();
+    ws.getRange(last, 1).setValue(datos.sinPrecioGlobal.length > 0
+      ? "Productos sin precio: " + datos.sinPrecioGlobal.join(", ")
+      : "Todos los productos tienen precio cargado (" + (datos.mesNombre||"") + ")")
+      .setBackground(datos.sinPrecioGlobal.length > 0 ? AMA : VCL)
+      .setFontWeight("bold").setFontSize(9).setWrap(true);
+    ws.setRowHeight(last, datos.sinPrecioGlobal.length > 0 ? 44 : 20);
+
+    ws.setColumnWidth(1, 260); ws.setColumnWidth(2, 130); ws.setColumnWidth(3, 100);
+    ws.setColumnWidth(4, 160); ws.setColumnWidth(5, 75);  ws.setColumnWidth(6, 90);
+    ws.setColumnWidth(7, 70);  ws.setColumnWidth(8, 80);  ws.setColumnWidth(9, 80);
+    ws.setColumnWidth(10, 80); ws.setColumnWidth(11, 280);
+    ws.setFrozenRows(3);
+
+    return { success: true, menus: datos.rows.length, mesNombre: datos.mesNombre };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  GENERAR HOJA CONSUMO POR REGISTRO (detalle ingredientes)
+// ============================================================
+function generarHojaConsumoDetalle() {
+  try {
+    var ss      = _ss();
+    var HOJA    = "Consumo por Registro";
+    var existente = ss.getSheetByName(HOJA);
+    if (existente) ss.deleteSheet(existente);
+    var ws = ss.insertSheet(HOJA);
+
+    var recData = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var sheet   = _ensureRegistros();
+    var last    = sheet.getLastRow();
+    var pObj    = _buildPrecios();
+    var precios = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+
+    var recMap = {};
+    for (var r = 1; r < recData.length; r++) {
+      var m = String(recData[r][0]).trim();
+      if (!recMap[m]) recMap[m] = [];
+      recMap[m].push({
+        codigo:    String(recData[r][1]).trim(),
+        producto:  String(recData[r][2]).trim(),
+        unidad:    String(recData[r][3]).trim(),
+        pesoBruto: _num(recData[r][4]),
+        pesoNeto:  _num(recData[r][6])
+      });
+    }
+
+    var hdrs = ["Fecha","Hora","Sector","Turno","Menú","Comensales",
+                "Paciente","Autorizado","Acompañante","Encargado",
+                "Código","Producto","UM","Peso Bruto Unit.","Peso Neto Unit.",
+                "Peso Bruto Total","Peso Neto Total","Precio Unit.","Costo Estimado"];
+    ws.getRange(1, 1, 1, hdrs.length).setValues([hdrs])
+      .setBackground("#1a4a2e").setFontColor("#FFFFFF").setFontWeight("bold");
+    ws.setRowHeight(1, 26);
+    ws.setFrozenRows(1);
+
+    if (last < 2) { ws.setColumnWidth(1, 100); return { success: true, filas: 0 }; }
+
+    var registros = sheet.getRange(2, 1, last - 1, REG_HEADERS.length).getValues();
+    var rows = [];
+
+    for (var i = 0; i < registros.length; i++) {
+      var reg   = registros[i];
+      var fecha = "";
+      if (reg[0]) {
+        fecha = reg[0] instanceof Date
+          ? Utilities.formatDate(reg[0], Session.getScriptTimeZone(), "dd/MM/yyyy")
+          : String(reg[0]);
+      }
+      var hora = "";
+      if (reg[1]) {
+        hora = reg[1] instanceof Date
+          ? Utilities.formatDate(reg[1], Session.getScriptTimeZone(), "HH:mm")
+          : String(reg[1]);
+      }
+      var sec   = reg[2] ? String(reg[2]) : "";
+      var turno = reg[3] ? String(reg[3]) : "";
+      var menu  = reg[4] ? String(reg[4]) : "";
+      var com   = reg[5] ? Number(reg[5]) : 0;
+      var pac   = reg[6] ? Number(reg[6]) : 0;
+      var aut   = reg[7] ? Number(reg[7]) : 0;
+      var aco   = reg[8] ? Number(reg[8]) : 0;
+      var enc   = reg[9] ? String(reg[9]) : "";
+
+      if (!menu || !com) continue;
+
+      var ingrs = null;
+      for (var mk in recMap) {
+        if (mk.toLowerCase() === menu.toLowerCase()) { ingrs = recMap[mk]; break; }
+      }
+      if (!ingrs) continue;
+
+      for (var j = 0; j < ingrs.length; j++) {
+        var ing    = ingrs[j];
+        var precio = precios[ing.codigo] !== undefined ? precios[ing.codigo] : null;
+        var totalBruto = round2(ing.pesoBruto * com);
+        var costoEst   = precio !== null ? _costoIngr(precio, rendimientos[ing.codigo], ing.pesoBruto * com) : "";
+        rows.push([
+          fecha, hora, sec, turno, menu, com, pac, aut, aco, enc,
+          ing.codigo, ing.producto, ing.unidad,
+          ing.pesoBruto, ing.pesoNeto,
+          totalBruto, round2(ing.pesoNeto * com),
+          precio !== null ? precio : "", costoEst
+        ]);
+      }
+    }
+
+    if (rows.length > 0) {
+      ws.getRange(2, 1, rows.length, hdrs.length).setValues(rows);
+      for (var rr = 0; rr < rows.length; rr++) {
+        var bg = rr % 2 === 0 ? "#ffffff" : "#f5f1eb";
+        ws.getRange(rr + 2, 1, 1, hdrs.length).setBackground(bg);
+      }
+    }
+
+    return { success: true, filas: rows.length };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  COSTOS POR MENÚ — RESUMEN
+// ============================================================
+function getCostosPorMenuResumen(sector, isAdmin) {
+  try {
+    var recData   = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var pObj      = _buildPrecios();
+    var precios   = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+    var mesNombre = pObj.mesNombre;
+
+    var headers   = recData[0] || [];
+    var sectorCol = -1;
+    for (var h = headers.length - 1; h >= 0; h--) {
+      if (String(headers[h]).trim().toLowerCase() === "sector") { sectorCol = h; break; }
+    }
+
+    var menusOrden = [];
+    for (var i = 1; i < recData.length; i++) {
+      var m = String(recData[i][0]).trim();
+      if (!m || menusOrden.indexOf(m) !== -1) continue;
+      if (!isAdmin && sector && sectorCol >= 0) {
+        var rs = String(recData[i][sectorCol]).trim();
+        if (rs && rs.toLowerCase() !== sector.toLowerCase()) continue;
+      }
+      menusOrden.push(m);
+    }
+    menusOrden.sort();
+
+    var resultado = [];
+    for (var mi = 0; mi < menusOrden.length; mi++) {
+      var menu      = menusOrden[mi];
+      var costoTotal = 0, calTotal = 0, sinPrecio = 0, conPrecio = 0;
+      var menuSector = "", numIngr = 0;
+
+      for (var r = 1; r < recData.length; r++) {
+        if (String(recData[r][0]).trim().toLowerCase() !== menu.toLowerCase()) continue;
+        numIngr++;
+        var cod    = String(recData[r][1]).trim();
+        var pb     = _num(recData[r][4]);
+        var cal    = _num(recData[r][10]);
+        var precio = precios[cod] !== undefined ? precios[cod] : null;
+        if (!menuSector && sectorCol >= 0) menuSector = String(recData[r][sectorCol]).trim();
+        if (precio !== null) { costoTotal += _costoIngr(precio, rendimientos[cod], pb); conPrecio++; }
+        else sinPrecio++;
+        calTotal += cal;
+      }
+
+      resultado.push({
+        menu:      menu,
+        sector:    menuSector,
+        numIngr:   numIngr,
+        costoTotal: round2(costoTotal),
+        calTotal:   round2(calTotal),
+        conPrecio:  conPrecio,
+        sinPrecio:  sinPrecio,
+        completo:   sinPrecio === 0
+      });
+    }
+
+    return { menus: resultado, mesNombre: mesNombre };
+  } catch(e) { return { error: e.message }; }
+}
+
+function getCostoMenuDetalle(menu, sector, isAdmin) {
+  try {
+    var recData = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var pObj    = _buildPrecios();
+    var precios = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+
+    var headers   = recData[0] || [];
+    var sectorCol = -1;
+    for (var h = headers.length - 1; h >= 0; h--) {
+      if (String(headers[h]).trim().toLowerCase() === "sector") { sectorCol = h; break; }
+    }
+
+    var ingredientes = [];
+    for (var r = 1; r < recData.length; r++) {
+      if (String(recData[r][0]).trim().toLowerCase() !== menu.toLowerCase()) continue;
+      if (!isAdmin && sector && sectorCol >= 0) {
+        var rs = String(recData[r][sectorCol]).trim();
+        if (rs && rs.toLowerCase() !== sector.toLowerCase()) continue;
+      }
+      var cod    = String(recData[r][1]).trim();
+      var precio = precios[cod] !== undefined ? precios[cod] : null;
+      var pb     = _num(recData[r][4]);
+      ingredientes.push({
+        codigo:    cod,
+        producto:  String(recData[r][2]).trim(),
+        um:        String(recData[r][3]).trim(),
+        pesoBruto: pb,
+        factorCorr: (_num(recData[r][5])||1),
+        pesoNeto:  _num(recData[r][6]),
+        precio:    precio,
+        costo:     _costoIngr(precio, rendimientos[cod], pb)
+      });
+    }
+
+    return { ok: true, ingredientes: ingredientes, mesNombre: pObj.mesNombre };
+  } catch(e) { return { ok: false, error: e.message }; }
+}
+
+function getCostosPorMenu(sector, isAdmin) {
+  return getCostosPorMenuResumen(sector, isAdmin);
+}
+
+function generarHojaCostosDetalle() {
+  try {
+    var datos = getCostosPorMenu("", true);
+    if (datos.error) return { error: datos.error };
+
+    var ss  = _ss();
+    var ex  = ss.getSheetByName(SHEET_COSTOS);
+    if (ex) ss.deleteSheet(ex);
+    var ws  = ss.insertSheet(SHEET_COSTOS);
+
+    var VERDE  = "#1a4a2e", VERDE2 = "#2d7a4f", VCLT = "#d4edda", AMA = "#fff3cd", GRIS = "#f2f2f2";
+
+    ws.getRange(1, 1, 1, 12).merge();
+    ws.getRange(1, 1).setValue(
+      "COSTO POR MENÚ — Detalle de ingredientes · Precios: " + (datos.mesNombre || "sin datos"))
+      .setBackground(VERDE).setFontColor("#FFFFFF").setFontWeight("bold")
+      .setFontSize(13).setHorizontalAlignment("center");
+    ws.setRowHeight(1, 32);
+
+    ws.getRange(2, 1, 1, 12).merge();
+    ws.getRange(2, 1).setValue(
+      "Generado: " + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm"))
+      .setBackground("#e8f4fd").setFontColor("#0c5460").setFontStyle("italic").setFontSize(9);
+    ws.setRowHeight(2, 18);
+
+    var hdrs = ["Menú","Sector","Código","Producto","UM",
+      "Peso Bruto (porción)","Factor Corr.","Peso Neto (porción)",
+      "Precio por UM ($)","Costo Ingrediente ($)","Calorías","Obs."];
+    ws.getRange(3, 1, 1, hdrs.length).setValues([hdrs])
+      .setBackground(VERDE2).setFontColor("#FFFFFF").setFontWeight("bold").setHorizontalAlignment("center");
+    ws.setRowHeight(3, 26);
+    ws.setFrozenRows(3);
+
+    var fila = 4;
+    for (var mi = 0; mi < datos.menus.length; mi++) {
+      var m  = datos.menus[mi];
+      var det = getCostoMenuDetalle(m.menu, "", true);
+      var ings = (det && det.ingredientes) ? det.ingredientes : [];
+      var bgM = mi % 2 === 0 ? "#f9f6f1" : "#ffffff";
+
+      for (var ii = 0; ii < ings.length; ii++) {
+        var ing = ings[ii];
+        var bgI = ing.precio !== null ? bgM : AMA;
+        ws.getRange(fila, 1).setValue(ii === 0 ? m.menu : "");
+        ws.getRange(fila, 2).setValue(ii === 0 ? (m.sector || "Global") : "");
+        ws.getRange(fila, 3).setValue(ing.codigo);
+        ws.getRange(fila, 4).setValue(ing.producto);
+        ws.getRange(fila, 5).setValue(ing.um);
+        ws.getRange(fila, 6).setValue(ing.pesoBruto);
+        ws.getRange(fila, 7).setValue(ing.factorCorr);
+        ws.getRange(fila, 8).setValue(ing.pesoNeto);
+        ws.getRange(fila, 9).setValue(ing.precio !== null ? ing.precio : "");
+        ws.getRange(fila, 10).setValue(ing.costo !== null ? ing.costo : "");
+        ws.getRange(fila, 11).setValue("");
+        ws.getRange(fila, 12).setValue(ing.precio === null ? "Sin precio" : "");
+        if (ing.precio !== null) {
+          ws.getRange(fila, 9).setNumberFormat('"$"#,##0.00');
+          ws.getRange(fila, 10).setNumberFormat('"$"#,##0.00');
+        }
+        ws.getRange(fila, 1, 1, 12).setBackground(bgI);
+        ws.setRowHeight(fila, 18);
+        fila++;
+      }
+
+      var bgSub = m.completo ? VCLT : AMA;
+      ws.getRange(fila, 1, 1, 12).merge();
+      ws.getRange(fila, 1).setValue(
+        "TOTAL " + m.menu + "  →  $" + m.costoTotal.toLocaleString() + "  |  " + m.calTotal + " kcal" +
+        (m.sinPrecio > 0 ? "  ⚠ " + m.sinPrecio + " ingrediente(s) sin precio" : "  ✓ completo"))
+        .setBackground(bgSub).setFontWeight("bold").setFontSize(9)
+        .setFontColor(m.completo ? VERDE : "#856404");
+      ws.setRowHeight(fila, 22);
+      fila++;
+
+      ws.getRange(fila, 1, 1, 12).merge();
+      ws.getRange(fila, 1).setBackground(GRIS);
+      ws.setRowHeight(fila, 6);
+      fila++;
+    }
+
+    var anchos = [220, 110, 80, 200, 50, 100, 80, 100, 110, 120, 70, 100];
+    for (var c = 0; c < anchos.length; c++) ws.setColumnWidth(c + 1, anchos[c]);
+
+    return { success: true, menus: datos.menus.length, mesNombre: datos.mesNombre };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  PRODUCCIÓN CON FECHA ELEGIDA + DESGLOSE POR TIPO
+//  selecciones: [{menu, desglose:{Paciente,Autorizado,Acompañante}}]
+// ============================================================
+function saveProduccion(selecciones, encargado, sector, turno, fechaElegida) {
+  // Lock obligatorio: la 2ª llamada espera a que termine la 1ª y recién ahí
+  // verifica duplicados (cuando la 1ª ya escribió en la hoja).
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+  } catch(e) {
+    return { error: "El sistema está ocupado guardando otro pedido. Esperá unos segundos y reintentá." };
+  }
+  try {
+    var tz  = Session.getScriptTimeZone();
+    var now = new Date();
+    var hora = Utilities.formatDate(now, tz, "HH:mm");
+
+    var fecha;
+    if (fechaElegida && fechaElegida.match(/^\d{2}\/\d{2}\/\d{4}$/)) {
+      fecha = fechaElegida;
+    } else {
+      fecha = Utilities.formatDate(now, tz, "dd/MM/yyyy");
+    }
+
+    var sheet  = _ensureRegistros();
+
+    // ── Protección anti-duplicados (verificación directa en la hoja) ──
+    // Se revisan las últimas filas guardadas: si en los últimos minutos ya
+    // existe una fila idéntica (fecha, sector, turno, menú y comensales) para
+    // cada menú del envío, se considera duplicado y NO se vuelve a guardar.
+    var VENTANA_MIN = 3; // minutos
+    var lastRow = sheet.getLastRow();
+    var recientes = [];
+    if (lastRow >= 2) {
+      var desde = Math.max(2, lastRow - 60); // mirar últimas ~60 filas
+      var bloque = sheet.getRange(desde, 1, lastRow - desde + 1, REG_HEADERS.length).getValues();
+      var ahoraMs = now.getTime();
+      for (var b = 0; b < bloque.length; b++) {
+        var rb = bloque[b];
+        var rFecha = rb[0] instanceof Date ? Utilities.formatDate(rb[0], tz, "dd/MM/yyyy") : String(rb[0]);
+        // hora guardada (HH:mm) -> comparar contra ahora para la ventana
+        var rHora = rb[1] instanceof Date ? Utilities.formatDate(rb[1], tz, "HH:mm") : String(rb[1]);
+        recientes.push({
+          fecha: rFecha, hora: rHora,
+          sector: String(rb[2]).trim().toLowerCase(),
+          turno: String(rb[3]).trim().toLowerCase(),
+          menu: String(rb[4]).trim().toLowerCase(),
+          com: Number(rb[5]) || 0
+        });
+      }
+    }
+    function _yaExiste(menu, com) {
+      // ¿hay una fila reciente idéntica de hoy/misma fecha y hora cercana?
+      for (var k = recientes.length - 1; k >= 0; k--) {
+        var r = recientes[k];
+        if (r.fecha === fecha &&
+            r.sector === (sector||"").toLowerCase() &&
+            r.turno  === (turno||"").toLowerCase() &&
+            r.menu   === menu.toLowerCase() &&
+            r.com    === com) {
+          // misma fecha+sector+turno+menu+comensales: comparar hora
+          if (_minutosEntre(r.hora, hora) <= VENTANA_MIN) return true;
+        }
+      }
+      return false;
+    }
+
+    var errors = [];
+    var guardados = 0, omitidos = 0;
+
+    for (var i = 0; i < selecciones.length; i++) {
+      var menu    = selecciones[i].menu;
+      var comInput = selecciones[i].desglose ? selecciones[i].desglose : selecciones[i].comensales;
+      var comanda = getComanda(menu, comInput, sector);
+      if (comanda.error) { errors.push(menu + ": " + comanda.error); continue; }
+
+      // Anti-duplicado: si ya existe esta misma carga reciente, saltear.
+      if (_yaExiste(menu, comanda.comensales)) { omitidos++; continue; }
+
+      var costo = 0;
+      for (var j = 0; j < comanda.items.length; j++) {
+        if (comanda.items[j].totalPrecio !== null) costo += comanda.items[j].totalPrecio;
+      }
+
+      var d = comanda.desglose;
+      sheet.appendRow([fecha, hora, sector, turno||"", menu, comanda.comensales,
+                       d["Paciente"]||0, d["Autorizado"]||0, d["Acompañante"]||0,
+                       encargado, comanda.totalCalorias, round2(costo)]);
+      _appendConsumoDetalle(fecha, hora, sector, turno||"", menu, comanda, encargado);
+      // registrar en "recientes" para que un duplicado dentro del mismo envío también se frene
+      recientes.push({ fecha: fecha, hora: hora, sector: (sector||"").toLowerCase(),
+                       turno: (turno||"").toLowerCase(), menu: menu.toLowerCase(), com: comanda.comensales });
+      guardados++;
+    }
+
+    if (lock) { try { lock.releaseLock(); } catch(e){} }
+    if (errors.length > 0) return { error: errors.join(" | ") };
+    if (guardados === 0 && omitidos > 0) {
+      return { success: true, fecha: fecha, hora: hora, cantidad: 0, duplicadoEvitado: true };
+    }
+    return { success: true, fecha: fecha, hora: hora, cantidad: guardados, omitidos: omitidos };
+  } catch(e) {
+    if (lock) { try { lock.releaseLock(); } catch(er){} }
+    return { error: e.message };
+  }
+}
+
+// ============================================================
+//  RESUMEN DE COSTOS
+// ============================================================
+function getResumenCostos(filtros, sector, isAdmin) {
+  try {
+    var sheet = _ensureRegistros();
+    var last  = sheet.getLastRow();
+    if (last < 2) return { registros: [], totales: { cantidad: 0, comensales: 0, costo: 0 } };
+
+    filtros = filtros || {};
+    var data = sheet.getRange(2, 1, last - 1, REG_HEADERS.length).getValues();
+
+    var pObj    = _buildPrecios();
+    var precios = pObj.precios;
+    var rendimientos = pObj.rendimientos || {};
+    var mesNombre = pObj.mesNombre;
+
+    var recData = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var recMap  = {};
+    for (var r = 1; r < recData.length; r++) {
+      var m = String(recData[r][0]).trim();
+      if (!recMap[m]) recMap[m] = [];
+      recMap[m].push({
+        codigo:    String(recData[r][1]).trim(),
+        producto:  String(recData[r][2]).trim(),
+        um:        String(recData[r][3]).trim(),
+        pesoBruto: _num(recData[r][4]),
+        pesoNeto:  _num(recData[r][6])
+      });
+    }
+
+    var result = [];
+    var totCantidad = 0, totComensales = 0, totCosto = 0;
+
+    for (var i = 0; i < data.length; i++) {
+      var row    = data[i];
+      var fMenu  = row[4] ? String(row[4]).trim() : "";
+      if (!fMenu) continue;
+
+      var tz      = Session.getScriptTimeZone();
+      var fFecha  = row[0] instanceof Date
+        ? Utilities.formatDate(row[0], tz, "dd/MM/yyyy")
+        : String(row[0]);
+      var fHora   = row[1] instanceof Date
+        ? Utilities.formatDate(row[1], tz, "HH:mm")
+        : (row[1] ? String(row[1]) : "");
+      var fSector = String(row[2]).trim();
+      var fTurno  = String(row[3]).trim();
+
+      if (!isAdmin && fSector.toLowerCase() !== sector.toLowerCase()) continue;
+      if (isAdmin && filtros.sector && filtros.sector !== "TODOS" &&
+          fSector.toLowerCase() !== filtros.sector.toLowerCase()) continue;
+      if (filtros.turno && filtros.turno !== "TODOS" &&
+          fTurno.toLowerCase() !== filtros.turno.toLowerCase()) continue;
+
+      if (filtros.fechaDesde || filtros.fechaHasta) {
+        var partes = fFecha.split("/");
+        if (partes.length === 3) {
+          var dFila = new Date(parseInt(partes[2]), parseInt(partes[1])-1, parseInt(partes[0]));
+          if (filtros.fechaDesde) {
+            var pd = filtros.fechaDesde.split("-");
+            if (dFila < new Date(parseInt(pd[0]), parseInt(pd[1])-1, parseInt(pd[2]))) continue;
+          }
+          if (filtros.fechaHasta) {
+            var ph = filtros.fechaHasta.split("-");
+            if (dFila > new Date(parseInt(ph[0]), parseInt(ph[1])-1, parseInt(ph[2]))) continue;
+          }
+        }
+      }
+
+      var comensales  = row[5] ? Number(row[5]) : 0;
+      var desg = { "Paciente": Number(row[6])||0, "Autorizado": Number(row[7])||0, "Acompañante": Number(row[8])||0 };
+      var costoGuardado = row[11] ? Number(row[11]) : 0;
+
+      var ingrs   = recMap[fMenu] || [];
+      var detalle = [];
+      var costoVivo = 0;
+      for (var j = 0; j < ingrs.length; j++) {
+        var ing    = ingrs[j];
+        var precio = precios[ing.codigo] !== undefined ? precios[ing.codigo] : null;
+        var costoIng = precio !== null ? _costoIngr(precio, rendimientos[ing.codigo], ing.pesoBruto * comensales) : null;
+        if (costoIng !== null) costoVivo += costoIng;
+        detalle.push({
+          codigo:    ing.codigo,
+          producto:  ing.producto,
+          um:        ing.um,
+          pesoBruto: round2(ing.pesoBruto * comensales),
+          pesoNeto:  round2(ing.pesoNeto  * comensales),
+          precio:    precio,
+          costo:     costoIng
+        });
+      }
+      costoVivo = round2(costoVivo);
+
+      // Recálculo en vivo: si el costo guardado es 0 (pedido viejo o sin
+      // calcular) pero el recálculo da un valor, se usa el recalculado.
+      var costoTotal = (costoGuardado > 0) ? costoGuardado : costoVivo;
+      var costoUnit  = comensales > 0 ? round2(costoTotal / comensales) : 0;
+
+      result.push({
+        fecha:        fFecha,
+        hora:         fHora,
+        sector:       fSector,
+        turno:        fTurno,
+        menu:         fMenu,
+        comensales:   comensales,
+        desglose:     desg,
+        desgloseTexto: _textoDesglose(desg),
+        encargado:    row[9] ? String(row[9]) : "",
+        costoUnit:    costoUnit,
+        costoTotal:   costoTotal,
+        detalle:      detalle
+      });
+
+      totCantidad++;
+      totComensales += comensales;
+      totCosto      += costoTotal;
+    }
+
+    result.reverse();
+    return {
+      registros: result,
+      totales:   { cantidad: totCantidad, comensales: totComensales, costo: round2(totCosto) },
+      mesNombre: mesNombre
+    };
+  } catch(e) { return { error: e.message }; }
+}
+
+function generarHojaResumenCostos() {
+  try {
+    var datos = getResumenCostos({}, "", true);
+    if (datos.error) return { error: datos.error };
+
+    var ss    = _ss();
+    var HOJA  = "Resumen de Costos";
+    var ex    = ss.getSheetByName(HOJA);
+    if (ex) ss.deleteSheet(ex);
+    var ws    = ss.insertSheet(HOJA);
+
+    var VERDE = "#1a4a2e", VERDE2 = "#2d7a4f", VCL = "#d4edda";
+
+    ws.getRange(1, 1, 1, 11).merge();
+    ws.getRange(1, 1).setValue(
+      "RESUMEN DE COSTOS POR MENÚ · Precios: " + (datos.mesNombre || "sin datos"))
+      .setBackground(VERDE).setFontColor("#FFFFFF").setFontWeight("bold")
+      .setFontSize(13).setHorizontalAlignment("center");
+    ws.setRowHeight(1, 32);
+
+    ws.getRange(2, 1, 1, 11).merge();
+    ws.getRange(2, 1).setValue(
+      "Generado: " + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm"))
+      .setBackground("#e8f4fd").setFontColor("#0c5460").setFontStyle("italic").setFontSize(9);
+    ws.setRowHeight(2, 18);
+
+    var hdrs = ["Fecha","Hora","Sector","Turno","Menú","Comensales","Paciente","Autorizado","Acompañante","Costo Unit. ($)","Costo Total ($)"];
+    ws.getRange(3, 1, 1, hdrs.length).setValues([hdrs])
+      .setBackground(VERDE2).setFontColor("#FFFFFF").setFontWeight("bold").setHorizontalAlignment("center");
+    ws.setFrozenRows(3);
+
+    var fila = 4;
+    var reg  = datos.registros;
+    for (var i = 0; i < reg.length; i++) {
+      var r  = reg[i];
+      var bg = i % 2 === 0 ? "#f9f6f1" : "#ffffff";
+      ws.getRange(fila, 1).setValue(r.fecha);
+      ws.getRange(fila, 2).setValue(r.hora);
+      ws.getRange(fila, 3).setValue(r.sector);
+      ws.getRange(fila, 4).setValue(r.turno);
+      ws.getRange(fila, 5).setValue(r.menu);
+      ws.getRange(fila, 6).setValue(r.comensales);
+      ws.getRange(fila, 7).setValue(r.desglose["Paciente"]||0);
+      ws.getRange(fila, 8).setValue(r.desglose["Autorizado"]||0);
+      ws.getRange(fila, 9).setValue(r.desglose["Acompañante"]||0);
+      ws.getRange(fila, 10).setValue(r.costoUnit).setNumberFormat('"$"#,##0.00');
+      ws.getRange(fila, 11).setValue(r.costoTotal).setNumberFormat('"$"#,##0.00');
+      ws.getRange(fila, 1, 1, 11).setBackground(bg);
+      ws.setRowHeight(fila, 18);
+      fila++;
+    }
+
+    ws.getRange(fila, 1, 1, 11).merge();
+    ws.getRange(fila, 1).setValue(
+      "TOTAL: " + datos.totales.cantidad + " registros · " +
+      datos.totales.comensales + " comensales · Costo total: $" +
+      datos.totales.costo.toLocaleString())
+      .setBackground(VCL).setFontWeight("bold").setFontColor(VERDE).setFontSize(10);
+    ws.setRowHeight(fila, 22);
+
+    var anchos = [90, 55, 130, 70, 220, 80, 75, 80, 90, 110, 110];
+    for (var c = 0; c < anchos.length; c++) ws.setColumnWidth(c + 1, anchos[c]);
+
+    return { success: true, filas: reg.length };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  PRECIOS DE VENTA POR SECTOR
+// ============================================================
+function getPreciosVenta() {
+  try {
+    var ss    = _ss();
+    var sheet = ss.getSheetByName(SHEET_PRECIOS_VENTA);
+    if (!sheet) {
+      sheet = ss.insertSheet(SHEET_PRECIOS_VENTA);
+      sheet.getRange(1,1,1,2).setValues([["Sector","Precio por Ración ($)"]]);
+      sheet.getRange(1,1,1,2).setFontWeight("bold").setBackground("#1a4a2e").setFontColor("#FFFFFF");
+      sheet.setColumnWidth(1,200); sheet.setColumnWidth(2,160);
+      return {};
+    }
+    var data = sheet.getDataRange().getValues();
+    var result = {};
+    for (var i = 1; i < data.length; i++) {
+      var sec = String(data[i][0]).trim();
+      var val = _parsePrecio(data[i][1]);
+      if (sec && val !== null) result[sec] = val;
+    }
+    return result;
+  } catch(e) { return {}; }
+}
+
+function savePrecioVenta(sector, precio) {
+  try {
+    var ss    = _ss();
+    var sheet = ss.getSheetByName(SHEET_PRECIOS_VENTA);
+    if (!sheet) {
+      getPreciosVenta();
+      sheet = ss.getSheetByName(SHEET_PRECIOS_VENTA);
+    }
+    var data = sheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim().toLowerCase() === sector.toLowerCase()) {
+        sheet.getRange(i+1, 2).setValue(precio);
+        return { ok: true };
+      }
+    }
+    sheet.appendRow([sector, precio]);
+    return { ok: true };
+  } catch(e) { return { ok: false, error: e.message }; }
+}
+
+// ============================================================
+//  FOTOS DE MENÚS
+// ============================================================
+function uploadFotoMenu(sector, fecha, turno, menu, tipoCliente, base64Data, fileName, mimeType) {
+  try {
+    var partes = fecha.split('/');
+    var dia = partes[0], mes = partes[1], anio = partes[2];
+    var mesNombre = ["ENERO","FEBRERO","MARZO","ABRIL","MAYO","JUNIO",
+                     "JULIO","AGOSTO","SEPTIEMBRE","OCTUBRE","NOVIEMBRE","DICIEMBRE"][parseInt(mes)-1];
+
+    var raiz  = _getOrCreateDriveFolder(null,   'GIPSY_FACTURACION');
+    var cSec  = _getOrCreateDriveFolder(raiz,   sector);
+    var cAnio = _getOrCreateDriveFolder(cSec,   anio);
+    var cMes  = _getOrCreateDriveFolder(cAnio,  mes + ' - ' + mesNombre);
+
+    var ext    = fileName.split('.').pop().toLowerCase();
+    var turnoSlug  = (turno||'sin-turno').toLowerCase().replace(/\s+/g,'-');
+    var clienteSlug = (tipoCliente||'sin-tipo').toLowerCase().replace(/\s+/g,'-');
+    var base   = dia+'-'+mes+'-'+anio+'_'+turnoSlug+'_'+clienteSlug+'_';
+    var idx    = 1;
+    while (cMes.getFilesByName(base+idx+'.'+ext).hasNext()) idx++;
+    var nombreFinal = base + idx + '.' + ext;
+
+    var blob = Utilities.newBlob(Utilities.base64Decode(base64Data), mimeType, nombreFinal);
+    var file = cMes.createFile(blob);
+
+    var ss    = _ss();
+    var sheet = ss.getSheetByName(SHEET_FOTOS_MENUS);
+    if (!sheet) {
+      sheet = ss.insertSheet(SHEET_FOTOS_MENUS);
+      var hdrs = ["Fecha","Hora","Sector","Turno","Menú","Tipo Cliente","Nombre","URL","Timestamp"];
+      sheet.getRange(1,1,1,hdrs.length).setValues([hdrs])
+        .setBackground("#1a4a2e").setFontColor("#FFFFFF").setFontWeight("bold");
+      sheet.setFrozenRows(1);
+    }
+
+    var tz  = Session.getScriptTimeZone();
+    var now = new Date();
+    var hora = Utilities.formatDate(now, tz, "HH:mm");
+    sheet.appendRow([fecha, hora, sector, turno||"", menu, tipoCliente||"", nombreFinal, file.getUrl(), now]);
+
+    return { ok: true, url: file.getUrl(), nombre: nombreFinal };
+  } catch(e) { return { ok: false, error: e.message }; }
+}
+
+function getFotosMenu(sector, fecha, menu) {
+  try {
+    var ss    = _ss();
+    var sheet = ss.getSheetByName(SHEET_FOTOS_MENUS);
+    if (!sheet || sheet.getLastRow() < 2) return [];
+    var data   = sheet.getDataRange().getValues();
+    var result = [];
+    for (var i = 1; i < data.length; i++) {
+      var tz = Session.getScriptTimeZone();
+      var fFecha = data[i][0] instanceof Date
+        ? Utilities.formatDate(data[i][0], tz, "dd/MM/yyyy")
+        : String(data[i][0]);
+      var fSector = String(data[i][2]).trim();
+      var fMenu   = String(data[i][4]).trim();
+      if (fFecha !== fecha) continue;
+      if (fSector.toLowerCase() !== sector.toLowerCase()) continue;
+      if (fMenu.toLowerCase() !== menu.toLowerCase()) continue;
+
+      var url    = String(data[i][7]);
+      var nombre = String(data[i][6]);
+      var ext    = nombre.split('.').pop().toLowerCase();
+
+      var dataUri = "";
+      if (ext !== 'pdf') {
+        try {
+          var idMatch = url.match(/[-\w]{25,}/);
+          if (idMatch) {
+            var blob = DriveApp.getFileById(idMatch[0]).getBlob();
+            dataUri = "data:" + blob.getContentType() + ";base64," +
+                      Utilities.base64Encode(blob.getBytes());
+          }
+        } catch(e) { }
+      }
+
+      result.push({
+        fecha:       fFecha,
+        hora:        data[i][1] ? String(data[i][1]) : "",
+        turno:       String(data[i][3]),
+        tipoCliente: String(data[i][5]),
+        nombre:      nombre,
+        url:         url,
+        dataUri:     dataUri
+      });
+    }
+    return result;
+  } catch(e) { return []; }
+}
+
+function _getOrCreateDriveFolder(parent, name) {
+  var iter = parent ? parent.getFoldersByName(name) : DriveApp.getFoldersByName(name);
+  if (iter.hasNext()) return iter.next();
+  return parent ? parent.createFolder(name) : DriveApp.createFolder(name);
+}
+
+function getCostosPorMenuConPorcentaje(sector, isAdmin) {
+  try {
+    var resumen  = getCostosPorMenuResumen(sector, isAdmin);
+    if (resumen.error) return resumen;
+    var preVenta = getPreciosVenta();
+    for (var i = 0; i < resumen.menus.length; i++) {
+      var m   = resumen.menus[i];
+      var sec = m.sector || sector;
+      var pv  = preVenta[sec] !== undefined ? preVenta[sec] : null;
+      if (pv === null && sector) pv = preVenta[sector] !== undefined ? preVenta[sector] : null;
+      m.precioVenta = pv;
+      m.pctCosto    = (pv && pv > 0 && m.costoTotal > 0) ? round2((m.costoTotal / pv) * 100) : null;
+    }
+    return resumen;
+  } catch(e) { return { error: e.message }; }
+}
+
+function testDrive() {
+  var carpetas = DriveApp.getFolders();
+  Logger.log("Drive autorizado correctamente");
+}
+
+// ============================================================
+//  CONTEO DE FOTOS POR REGISTRO (indicador en Historial)
+// ============================================================
+function getConteoFotos(registros) {
+  try {
+    var conteo = {};
+    if (!registros || registros.length === 0) return conteo;
+
+    var ss    = _ss();
+    var sheet = ss.getSheetByName(SHEET_FOTOS_MENUS);
+    if (!sheet || sheet.getLastRow() < 2) return conteo;
+
+    var data = sheet.getDataRange().getValues();
+    var tz   = Session.getScriptTimeZone();
+
+    for (var i = 1; i < data.length; i++) {
+      var fFecha = data[i][0] instanceof Date
+        ? Utilities.formatDate(data[i][0], tz, "dd/MM/yyyy")
+        : String(data[i][0]).trim();
+      var fSector = String(data[i][2]).trim().toLowerCase();
+      var fMenu   = String(data[i][4]).trim().toLowerCase();
+      var clave   = fFecha + "|" + fMenu + "|" + fSector;
+      conteo[clave] = (conteo[clave] || 0) + 1;
+    }
+    return conteo;
+  } catch(e) { return {}; }
+}
+
+// ============================================================
+//  INFORME MENSUAL / POR RANGO DE FECHAS  (solo administración)
+//  Lee la hoja Registros y arma: resumen general, detalle por
+//  sector (con desglose por tipo) y ranking de menús más pedidos.
+//  Genera un PDF, lo guarda en Drive y lo devuelve en base64.
+//  fechaDesde / fechaHasta llegan en formato ISO "yyyy-mm-dd".
+// ============================================================
+function generarInformePDF(fechaDesde, fechaHasta) {
+  try {
+    var sheet = _ensureRegistros();
+    var last  = sheet.getLastRow();
+    if (last < 2) return { error: "No hay registros cargados todavía." };
+
+    var data = sheet.getRange(2, 1, last - 1, REG_HEADERS.length).getValues();
+    var tz   = Session.getScriptTimeZone();
+
+    // Recetas y precios para recalcular costo en vivo (pedidos viejos con costo 0)
+    var pObjInf = _buildPrecios();
+    var preciosInf = pObjInf.precios;
+    var rendInf = pObjInf.rendimientos || {};
+    var recDataInf = _getSheet(SHEET_RECETAS).getDataRange().getValues();
+    var recMapInf = {};
+    for (var rr = 1; rr < recDataInf.length; rr++) {
+      var mm = String(recDataInf[rr][0]).trim();
+      if (!mm) continue;
+      if (!recMapInf[mm]) recMapInf[mm] = [];
+      recMapInf[mm].push({
+        codigo:    String(recDataInf[rr][1]).trim(),
+        pesoBruto: _num(recDataInf[rr][4])
+      });
+    }
+    function _costoVivoMenu(menu, comensales) {
+      var ings = recMapInf[menu] || [];
+      var t = 0;
+      for (var x = 0; x < ings.length; x++) {
+        var pr = preciosInf[ings[x].codigo];
+        if (pr !== undefined) {
+          var ci = _costoIngr(pr, rendInf[ings[x].codigo], ings[x].pesoBruto * comensales);
+          if (ci !== null) t += ci;
+        }
+      }
+      return round2(t);
+    }
+
+    // Límites de fecha (si vienen vacíos, no acotan)
+    var dDesde = null, dHasta = null;
+    if (fechaDesde) { var pd = fechaDesde.split("-"); dDesde = new Date(parseInt(pd[0]), parseInt(pd[1])-1, parseInt(pd[2])); }
+    if (fechaHasta) { var ph = fechaHasta.split("-"); dHasta = new Date(parseInt(ph[0]), parseInt(ph[1])-1, parseInt(ph[2])); }
+
+    // Acumuladores
+    var totPedidos = 0, totComensales = 0, totCosto = 0;
+    var totPac = 0, totAut = 0, totAco = 0;
+    var porSector = {};   // sector -> {pedidos, comensales, pac, aut, aco, costo}
+    var porMenu   = {};   // sector -> { menu -> {veces, comensales, costo} }
+
+    for (var i = 0; i < data.length; i++) {
+      var row   = data[i];
+      var fMenu = row[4] ? String(row[4]).trim() : "";
+      if (!fMenu) continue;
+
+      var fFecha = row[0] instanceof Date
+        ? Utilities.formatDate(row[0], tz, "dd/MM/yyyy")
+        : String(row[0]);
+      // Fecha de la fila como Date para comparar
+      var dFila = null;
+      if (row[0] instanceof Date) {
+        dFila = new Date(row[0].getFullYear(), row[0].getMonth(), row[0].getDate());
+      } else {
+        var p = fFecha.split("/");
+        if (p.length === 3) dFila = new Date(parseInt(p[2]), parseInt(p[1])-1, parseInt(p[0]));
+      }
+      if (dFila) {
+        if (dDesde && dFila < dDesde) continue;
+        if (dHasta && dFila > dHasta) continue;
+      }
+
+      var fSector = String(row[2]).trim() || "(sin sector)";
+      var com  = Number(row[5]) || 0;
+      var pac  = Number(row[6]) || 0;
+      var aut  = Number(row[7]) || 0;
+      var aco  = Number(row[8]) || 0;
+      var cost = Number(row[11]) || 0;
+      if (cost <= 0) cost = _costoVivoMenu(fMenu, com);  // pedido viejo: recalcular
+
+      totPedidos++;
+      totComensales += com;
+      totCosto += cost;
+      totPac += pac; totAut += aut; totAco += aco;
+
+      if (!porSector[fSector]) porSector[fSector] = { pedidos:0, comensales:0, pac:0, aut:0, aco:0, costo:0 };
+      porSector[fSector].pedidos++;
+      porSector[fSector].comensales += com;
+      porSector[fSector].pac += pac;
+      porSector[fSector].aut += aut;
+      porSector[fSector].aco += aco;
+      porSector[fSector].costo += cost;
+
+      if (!porMenu[fSector]) porMenu[fSector] = {};
+      if (!porMenu[fSector][fMenu]) porMenu[fSector][fMenu] = { veces:0, comensales:0, costo:0 };
+      porMenu[fSector][fMenu].veces++;
+      porMenu[fSector][fMenu].comensales += com;
+      porMenu[fSector][fMenu].costo += cost;
+    }
+
+    if (totPedidos === 0) return { error: "No hay registros en el rango de fechas seleccionado." };
+
+    // Ordenar sectores por costo desc
+    var sectoresArr = [];
+    for (var s in porSector) { var o = porSector[s]; o.sector = s; sectoresArr.push(o); }
+    sectoresArr.sort(function(a,b){ return b.costo - a.costo; });
+
+    // ── Formato de pesos ──
+    function pesos(n) {
+      return "$" + (Number(n)||0).toLocaleString("es-AR", {minimumFractionDigits:2, maximumFractionDigits:2});
+    }
+    function esc(t) {
+      return String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+
+    // Rango legible
+    var rangoTxt;
+    if (dDesde || dHasta) {
+      var dTxt = dDesde ? Utilities.formatDate(dDesde, tz, "dd/MM/yyyy") : "inicio";
+      var hTxt = dHasta ? Utilities.formatDate(dHasta, tz, "dd/MM/yyyy") : "hoy";
+      rangoTxt = dTxt + " al " + hTxt;
+    } else {
+      rangoTxt = "Todos los registros";
+    }
+    var generado = Utilities.formatDate(new Date(), tz, "dd/MM/yyyy HH:mm");
+
+    // ── HTML del informe ──
+    var VERDE = "#1a4a2e", VERDE2 = "#2d7a4f", CREMA = "#f8f4ee", ORO = "#c9952a";
+    var html = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+      + 'body{font-family:Arial,Helvetica,sans-serif;color:#333;margin:0;padding:24px;}'
+      + 'h1{color:' + VERDE + ';font-size:20px;margin:0 0 2px;}'
+      + '.sub{color:#777;font-size:11px;margin-bottom:16px;}'
+      + 'h2{color:' + VERDE + ';font-size:14px;margin:22px 0 8px;border-bottom:2px solid ' + VERDE + ';padding-bottom:4px;}'
+      + 'table{width:100%;border-collapse:collapse;font-size:11px;margin-bottom:8px;}'
+      + 'th{background:' + VERDE2 + ';color:#fff;padding:6px 8px;text-align:left;}'
+      + 'td{padding:5px 8px;border-bottom:1px solid #ddd;}'
+      + 'td.n,th.n{text-align:right;}'
+      + 'tr:nth-child(even) td{background:#f6f3ed;}'
+      + '.cards{width:100%;margin-bottom:8px;}'
+      + '.card{display:inline-block;width:23%;background:' + CREMA + ';border:1px solid #ddd5c8;border-radius:8px;padding:10px;margin-right:1%;text-align:center;vertical-align:top;}'
+      + '.card .num{font-size:18px;font-weight:bold;color:' + VERDE + ';}'
+      + '.card .lbl{font-size:10px;color:#888;}'
+      + '.tot td{font-weight:bold;background:#eaf3ec !important;color:' + VERDE + ';border-top:2px solid ' + VERDE + ';}'
+      + '</style></head><body>';
+
+    html += '<h1>Informe de Comandas</h1>';
+    html += '<div class="sub">Período: ' + esc(rangoTxt) + ' &nbsp;·&nbsp; Generado: ' + generado + '</div>';
+
+    // Resumen general (tarjetas)
+    html += '<div class="cards">'
+      + '<div class="card"><div class="num">' + totPedidos + '</div><div class="lbl">Pedidos</div></div>'
+      + '<div class="card"><div class="num">' + totComensales + '</div><div class="lbl">Comensales</div></div>'
+      + '<div class="card"><div class="num">' + pesos(totCosto) + '</div><div class="lbl">Costo total</div></div>'
+      + '<div class="card"><div class="num">' + sectoresArr.length + '</div><div class="lbl">Sectores</div></div>'
+      + '</div>';
+    html += '<div style="font-size:11px;color:#555;margin-bottom:4px">Comensales por tipo: '
+      + '<b>' + totPac + '</b> Paciente &nbsp;·&nbsp; <b>' + totAut + '</b> Autorizado &nbsp;·&nbsp; <b>' + totAco + '</b> Acompañante</div>';
+
+    // Detalle por sector
+    html += '<h2>Detalle por sector</h2>';
+    html += '<table><tr><th>Sector</th><th class="n">Pedidos</th><th class="n">Comensales</th>'
+      + '<th class="n">Pac.</th><th class="n">Aut.</th><th class="n">Acomp.</th><th class="n">Costo</th></tr>';
+    for (var k = 0; k < sectoresArr.length; k++) {
+      var sv = sectoresArr[k];
+      html += '<tr><td>' + esc(sv.sector) + '</td>'
+        + '<td class="n">' + sv.pedidos + '</td>'
+        + '<td class="n">' + sv.comensales + '</td>'
+        + '<td class="n">' + sv.pac + '</td>'
+        + '<td class="n">' + sv.aut + '</td>'
+        + '<td class="n">' + sv.aco + '</td>'
+        + '<td class="n">' + pesos(sv.costo) + '</td></tr>';
+    }
+    html += '<tr class="tot"><td>TOTAL</td>'
+      + '<td class="n">' + totPedidos + '</td>'
+      + '<td class="n">' + totComensales + '</td>'
+      + '<td class="n">' + totPac + '</td>'
+      + '<td class="n">' + totAut + '</td>'
+      + '<td class="n">' + totAco + '</td>'
+      + '<td class="n">' + pesos(totCosto) + '</td></tr>';
+    html += '</table>';
+
+    // Ranking de menús: top 3 de cada sector
+    html += '<h2>Top 3 menús por sector</h2>';
+    for (var si = 0; si < sectoresArr.length; si++) {
+      var secNom = sectoresArr[si].sector;
+      var menusSec = porMenu[secNom] || {};
+      var arr = [];
+      for (var mm in menusSec) { var mo = menusSec[mm]; mo.menu = mm; arr.push(mo); }
+      arr.sort(function(a,b){ return (b.veces - a.veces) || (b.comensales - a.comensales); });
+      var top = arr.slice(0, 3);
+
+      html += '<div style="font-size:12px;font-weight:bold;color:' + VERDE + ';margin:10px 0 4px">' + esc(secNom) + '</div>';
+      html += '<table><tr><th style="width:34px" class="n">#</th><th>Menú</th>'
+        + '<th class="n">Veces</th><th class="n">Comensales</th><th class="n">Costo acumulado</th></tr>';
+      if (top.length === 0) {
+        html += '<tr><td colspan="5" style="color:#999">Sin datos</td></tr>';
+      } else {
+        for (var t = 0; t < top.length; t++) {
+          var mv = top[t];
+          html += '<tr><td class="n">' + (t+1) + '</td>'
+            + '<td>' + esc(mv.menu) + '</td>'
+            + '<td class="n">' + mv.veces + '</td>'
+            + '<td class="n">' + mv.comensales + '</td>'
+            + '<td class="n">' + pesos(mv.costo) + '</td></tr>';
+        }
+      }
+      html += '</table>';
+    }
+
+    html += '<div style="margin-top:18px;font-size:9px;color:#aaa;text-align:center">'
+      + 'Sistema de Comandas · Informe generado automáticamente</div>';
+    html += '</body></html>';
+
+    // ── Convertir a PDF ──
+    var nombrePdf = "Informe_Comandas_" 
+      + (dDesde ? Utilities.formatDate(dDesde, tz, "yyyy-MM-dd") : "inicio") + "_a_"
+      + (dHasta ? Utilities.formatDate(dHasta, tz, "yyyy-MM-dd") : "hoy") + ".pdf";
+
+    var blob = Utilities.newBlob(html, "text/html", "informe.html").getAs("application/pdf");
+    blob.setName(nombrePdf);
+
+    // Guardar en Drive: GIPSY_FACTURACION / Informes Mensuales
+    var raiz = _getOrCreateDriveFolder(null, 'GIPSY_FACTURACION');
+    var cInf = _getOrCreateDriveFolder(raiz, 'Informes Mensuales');
+    var file = cInf.createFile(blob);
+
+    var b64 = Utilities.base64Encode(blob.getBytes());
+
+    return {
+      ok: true,
+      nombre: nombrePdf,
+      base64: b64,
+      url: file.getUrl(),
+      resumen: {
+        pedidos: totPedidos,
+        comensales: totComensales,
+        costo: round2(totCosto),
+        sectores: sectoresArr.length,
+        rango: rangoTxt
+      }
+    };
+  } catch(e) { return { error: e.message }; }
+}
+
+// ============================================================
+//  DIAGNÓSTICO DE PRECIOS — ejecutar desde el editor y ver Logs
+//  (Ejecutar > seleccionar "diagnosticarPrecios" > ver Registro de ejecución)
+// ============================================================
+function diagnosticarPrecios() {
+  try {
+    Logger.log("=== DIAGNÓSTICO DE PRECIOS ===");
+    // 1) ¿Encuentra la hoja?
+    var hoja = _ss().getSheetByName(SHEET_PRECIOS_REND);
+    if (!hoja) {
+      Logger.log("✗ NO se encontró la hoja '" + SHEET_PRECIOS_REND + "' en el archivo principal.");
+      Logger.log("  Hojas disponibles en el archivo principal:");
+      var todas = _ss().getSheets();
+      for (var i = 0; i < todas.length; i++) Logger.log("    - '" + todas[i].getName() + "'");
+      return;
+    }
+    Logger.log("✓ Hoja encontrada: '" + hoja.getName() + "'");
+    Logger.log("  Filas: " + hoja.getLastRow() + " | Columnas: " + hoja.getLastColumn());
+
+    // 2) Encabezados
+    var headers = hoja.getRange(1, 1, 1, hoja.getLastColumn()).getValues()[0];
+    Logger.log("  Encabezados: " + JSON.stringify(headers));
+
+    // 3) Construir precios y ver cuántos cargó
+    var pObj = _buildPrecios();
+    var cuantos = 0; for (var k in pObj.precios) cuantos++;
+    var cuantosR = 0; for (var k2 in pObj.rendimientos) cuantosR++;
+    Logger.log("  Precios cargados: " + cuantos);
+    Logger.log("  Rendimientos cargados: " + cuantosR);
+
+    // 4) Probar códigos concretos
+    var test = ["F-P36", "A-S448", "C-R3F", "A-S678"];
+    for (var t = 0; t < test.length; t++) {
+      Logger.log("  " + test[t] + " -> precio: " + pObj.precios[test[t]] + " | rend: " + pObj.rendimientos[test[t]]);
+    }
+  } catch(e) {
+    Logger.log("✗ ERROR: " + e.message);
+  }
+}
+function _sheetPrecios() {
+  var hojaRend = _ss().getSheetByName(SHEET_PRECIOS_REND);
+
+  Logger.log(hojaRend ? hojaRend.getName() : "NO ENCONTRADA");
+
+  if (hojaRend) return hojaRend;
+
+  var ss = SpreadsheetApp.openById(SPREADSHEET_PRECIOS_ID);
+  return ss.getSheetByName(SHEET_PRECIOS);
+}
+function backupRecetas() {
+  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
+  var original = ss.getSheetByName("Recetas");
+  var copia = original.copyTo(ss);
+
+  copia.setName("Recetas_BACKUP_" +
+    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd_HHmm"));
+
+  Logger.log("Backup creado correctamente.");
+}
+function normalizarRecetas() {
+
+  var sh = _getSheet("Recetas");
+  var datos = sh.getDataRange().getValues();
+
+  var cambios = 0;
+
+  for (var i = 1; i < datos.length; i++) {
+
+    var um = String(datos[i][3]).trim().toUpperCase();   // Columna D
+    var peso = Number(datos[i][4]);                      // Columna E
+
+    if (isNaN(peso)) continue;
+
+    // Solo gramos
+    if (um == "GS" || um == "GR" || um == "G") {
+
+      // 1.5 -> 150
+      if (peso > 0 && peso < 10) {
+        datos[i][4] = peso * 100;
+        cambios++;
+      }
+
+    }
+
+    // Solo mililitros
+    if (um == "ML") {
+
+      // 1.5 -> 150
+      if (peso > 0 && peso < 10) {
+        datos[i][4] = peso * 100;
+        cambios++;
+      }
+
+    }
+
+  }
+
+  sh.getRange(1,1,datos.length,datos[0].length).setValues(datos);
+
+  SpreadsheetApp.flush();
+
+  Logger.log("Cantidad de recetas corregidas: " + cambios);
+
+}
+function convertirCantidad(cantidad, um) {
+  um = String(um).trim().toUpperCase();
+  cantidad = Number(cantidad) || 0;
+
+  switch (um) {
+    case "KG":
+      return { cantidad: cantidad * 1000, unidad: "g", tipo: "PESO" };
+
+    case "GS":
+    case "GR":
+    case "G":
+      return { cantidad: cantidad, unidad: "g", tipo: "PESO" };
+
+    case "LT":
+    case "L":
+      return { cantidad: cantidad * 1000, unidad: "ml", tipo: "VOLUMEN" };
+
+    case "ML":
+      return { cantidad: cantidad, unidad: "ml", tipo: "VOLUMEN" };
+
+    default:
+      return { cantidad: cantidad, unidad: "un", tipo: "UNIDAD" };
+  }
+}
+function calcularCosto(precio, rendimiento, cantidad) {
+    if (!precio || !rendimiento) return null;
+    return round2((precio / rendimiento) * cantidad);
+}
+function mostrarCantidad(cantidad, unidad){
+
+    if(unidad=="g")
+        return cantidad+" g";
+
+    if(unidad=="ml")
+        return cantidad+" ml";
+
+    return cantidad+" un";
+}
